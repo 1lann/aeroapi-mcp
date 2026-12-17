@@ -103,7 +103,7 @@ func (s *server) getFlight(ctx context.Context, _ *mcp.CallToolRequest, args Get
 	}
 	log.Printf("get_flight ident=%q status=%d dur=%s", ident, resp.StatusCode, time.Since(start).Round(time.Millisecond))
 
-	text := string(body)
+	text := strings.TrimSpace(string(body))
 	if len(body) > maxBody {
 		text = string(body[:maxBody]) + fmt.Sprintf("\n... [truncated at %d bytes; narrow start/end or lower max_pages]", maxBody)
 	}
@@ -123,7 +123,7 @@ func newMCPServer(s *server) *mcp.Server {
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "get_flight",
 		Description: toolDesc,
-		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true, OpenWorldHint: ptr(true)},
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true, IdempotentHint: true, OpenWorldHint: ptr(true)},
 	}, s.getFlight)
 	return srv
 }
