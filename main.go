@@ -4,16 +4,16 @@
 // every field (terminals, gates, scheduled/estimated/actual times, aircraft, delays, ...)
 // is there for the model to use.
 //
-// Auth: a shared secret token, accepted either as
-//   - Authorization: Bearer <token>        (for clients that let you set headers)
-//   - the URL path /mcp/<token>             (for claude.ai custom connectors, which only take a URL)
+// The server holds no secrets: the client's own AeroAPI key is the token, and it's forwarded
+// to AeroAPI as x-apikey on each call. It's taken from either
+//   - the URL path /mcp/<aeroapi key>          (for claude.ai custom connectors, which only take a URL)
+//   - Authorization: Bearer <aeroapi key> on /mcp (for clients that let you set headers)
 //
-// Every other path is a 404, apart from /healthz.
+// A wrong key only fails when AeroAPI rejects it. Every other path is a 404, apart from /healthz.
 package main
 
 import (
 	"context"
-	"crypto/subtle"
 	"flag"
 	"fmt"
 	"io"
@@ -54,10 +54,15 @@ const toolDesc = "Look up a flight in FlightAware AeroAPI (GET /flights/{ident})
 	"AeroAPI only has flights up to about 2 days ahead, and terminals and gates usually appear only a day or two before departure. " +
 	"Prefer ICAO idents (UAL4 rather than UA4) to avoid ambiguity."
 
-type server struct {
+type upstream struct {
 	baseURL string
-	key     string
 	client  *http.Client
+}
+
+// server is one request's view of AeroAPI, carrying that request's key.
+type server struct {
+	*upstream
+	key string
 }
 
 func (s *server) getFlight(ctx context.Context, _ *mcp.CallToolRequest, args GetFlightArgs) (*mcp.CallToolResult, any, error) {
@@ -130,11 +135,21 @@ func newMCPServer(s *server) *mcp.Server {
 
 func ptr[T any](v T) *T { return &v }
 
-// handler serves /healthz, and /mcp behind the token (bearer header or /mcp/<token>). Anything else is a 404.
-func handler(token string, mcpServer *mcp.Server) http.Handler {
-	mcpHandler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return mcpServer },
-		&mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true})
-	eq := func(s string) bool { return subtle.ConstantTimeCompare([]byte(s), []byte(token)) == 1 }
+type keyCtx struct{}
+
+// handler serves /healthz, and /mcp with the caller's AeroAPI key taken from the path (/mcp/<key>) or a
+// bearer header. Anything else is a 404. Each request gets its own MCP server bound to its key (the
+// transport is stateless, so there's nothing to share between requests).
+func handler(up *upstream) http.Handler {
+	mcpHandler := mcp.NewStreamableHTTPHandler(func(r *http.Request) *mcp.Server {
+		return newMCPServer(&server{upstream: up, key: r.Context().Value(keyCtx{}).(string)})
+	}, &mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true})
+
+	withKey := func(w http.ResponseWriter, r *http.Request, key string) {
+		r = r.WithContext(context.WithValue(r.Context(), keyCtx{}, key))
+		r.URL.Path, r.URL.RawPath = "/mcp", ""
+		mcpHandler.ServeHTTP(w, r)
+	}
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
@@ -142,39 +157,45 @@ func handler(token string, mcpServer *mcp.Server) http.Handler {
 			w.Write([]byte("ok"))
 			return
 		case r.URL.Path == "/mcp":
-			if h := r.Header.Get("Authorization"); strings.HasPrefix(h, "Bearer ") && eq(strings.TrimPrefix(h, "Bearer ")) {
-				mcpHandler.ServeHTTP(w, r)
+			if key, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer "); ok && validKey(key) {
+				withKey(w, r, key)
 				return
 			}
-			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			http.Error(w, "unauthorized: put your AeroAPI key in the path (/mcp/<key>) or a bearer header", http.StatusUnauthorized)
 			return
 		}
-		if p, ok := strings.CutPrefix(r.URL.Path, "/mcp/"); ok && eq(strings.TrimSuffix(p, "/")) {
-			r.URL.Path, r.URL.RawPath = "/mcp", ""
-			mcpHandler.ServeHTTP(w, r)
-			return
+		if key, ok := strings.CutPrefix(r.URL.Path, "/mcp/"); ok {
+			if key = strings.TrimSuffix(key, "/"); validKey(key) {
+				withKey(w, r, key)
+				return
+			}
 		}
 		http.NotFound(w, r)
 	})
 }
 
+// validKey rejects what can't be an AeroAPI key, so stray paths stay 404s.
+func validKey(k string) bool {
+	if len(k) < 8 || len(k) > 256 {
+		return false
+	}
+	for _, c := range k {
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_' || c == '.') {
+			return false
+		}
+	}
+	return true
+}
+
 func main() {
 	flag.Parse()
 
-	token := os.Getenv("AEROAPI_MCP_TOKEN")
-	if len(token) < 32 {
-		log.Fatal("set AEROAPI_MCP_TOKEN to a long random secret (>=32 chars), e.g. `openssl rand -hex 32`")
-	}
-	key := os.Getenv("AEROAPI_KEY")
-	if key == "" {
-		log.Fatal("set AEROAPI_KEY to your FlightAware AeroAPI key")
-	}
 	baseURL := strings.TrimSuffix(os.Getenv("AEROAPI_BASE_URL"), "/")
 	if baseURL == "" {
 		baseURL = defaultBaseURL
 	}
 
-	s := &server{baseURL: baseURL, key: key, client: &http.Client{Timeout: 45 * time.Second}}
+	up := &upstream{baseURL: baseURL, client: &http.Client{Timeout: 45 * time.Second}}
 	log.Printf("aeroapi-mcp listening on %s", *addr)
-	log.Fatal(http.ListenAndServe(*addr, handler(token, newMCPServer(s))))
+	log.Fatal(http.ListenAndServe(*addr, handler(up)))
 }

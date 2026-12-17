@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -10,12 +11,12 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-const testToken = "0123456789abcdef0123456789abcdef"
+const goodKey = "good-key-0123456789"
 
 // fakeAeroAPI answers /flights/{ident} like AeroAPI: 401 without the right key.
 func fakeAeroAPI(t *testing.T, gotQuery *string) *httptest.Server {
 	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("x-apikey") != "good-key" {
+		if r.Header.Get("x-apikey") != goodKey {
 			w.WriteHeader(http.StatusUnauthorized)
 			w.Write([]byte(`{"title":"Invalid API key","status":401}`))
 			return
@@ -39,9 +40,8 @@ func connect(t *testing.T, endpoint string) *mcp.ClientSession {
 	return session
 }
 
-func newTestServer(t *testing.T, upstream, key string) *httptest.Server {
-	s := &server{baseURL: upstream, key: key, client: http.DefaultClient}
-	ts := httptest.NewServer(handler(testToken, newMCPServer(s)))
+func newTestServer(t *testing.T, baseURL string) *httptest.Server {
+	ts := httptest.NewServer(handler(&upstream{baseURL: baseURL, client: http.DefaultClient}))
 	t.Cleanup(ts.Close)
 	return ts
 }
@@ -58,9 +58,9 @@ func TestGetFlight(t *testing.T) {
 	var q string
 	up := fakeAeroAPI(t, &q)
 	defer up.Close()
-	ts := newTestServer(t, up.URL, "good-key")
+	ts := newTestServer(t, up.URL)
 
-	session := connect(t, ts.URL+"/mcp/"+testToken)
+	session := connect(t, ts.URL+"/mcp/"+goodKey)
 	tools, err := session.ListTools(context.Background(), nil)
 	if err != nil || len(tools.Tools) != 1 || tools.Tools[0].Name != "get_flight" {
 		t.Fatalf("tools = %+v, err = %v", tools, err)
@@ -85,9 +85,9 @@ func TestUpstreamErrorIsToolError(t *testing.T) {
 	var q string
 	up := fakeAeroAPI(t, &q)
 	defer up.Close()
-	ts := newTestServer(t, up.URL, "bad-key")
+	ts := newTestServer(t, up.URL)
 
-	res, err := connect(t, ts.URL+"/mcp/"+testToken).CallTool(context.Background(),
+	res, err := connect(t, ts.URL+"/mcp/bad-key-0123456789").CallTool(context.Background(),
 		&mcp.CallToolParams{Name: "get_flight", Arguments: map[string]any{"ident": "UAL4"}})
 	if err != nil {
 		t.Fatal(err)
@@ -98,7 +98,7 @@ func TestUpstreamErrorIsToolError(t *testing.T) {
 }
 
 func TestAuth(t *testing.T) {
-	ts := newTestServer(t, "http://unused.invalid", "k")
+	ts := newTestServer(t, "http://unused.invalid")
 	for path, want := range map[string]int{
 		"/healthz":                              200,
 		"/mcp":                                  401,
@@ -121,7 +121,7 @@ func TestAuth(t *testing.T) {
 	}
 
 	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"ping"}`))
-	req.Header.Set("Authorization", "Bearer "+testToken)
+	req.Header.Set("Authorization", "Bearer "+goodKey)
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json, text/event-stream")
 	resp, err := http.DefaultClient.Do(req)
@@ -131,5 +131,27 @@ func TestAuth(t *testing.T) {
 	resp.Body.Close()
 	if resp.StatusCode != 200 {
 		t.Errorf("bearer /mcp: status %d", resp.StatusCode)
+	}
+}
+
+func TestBearerKeyIsForwarded(t *testing.T) {
+	var q string
+	up := fakeAeroAPI(t, &q)
+	defer up.Close()
+	ts := newTestServer(t, up.URL)
+
+	body := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_flight","arguments":{"ident":"UAL4"}}}`
+	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/mcp", strings.NewReader(body))
+	req.Header.Set("Authorization", "Bearer "+goodKey)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	b, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != 200 || !strings.Contains(string(b), "terminal_origin") || strings.Contains(string(b), `"isError":true`) {
+		t.Errorf("status %d, body %s", resp.StatusCode, b)
 	}
 }

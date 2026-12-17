@@ -24,27 +24,30 @@ gates usually appear only a day or two before departure.
 ## Running
 
 ```sh
-docker run -p 8080:8080 \
-  -e AEROAPI_MCP_TOKEN="$(openssl rand -hex 32)" \
-  -e AEROAPI_KEY=your-aeroapi-key \
-  ghcr.io/1lann/aeroapi-mcp
+docker run -p 8080:8080 ghcr.io/1lann/aeroapi-mcp
 ```
+
+The server holds no secrets. Each client brings its own AeroAPI key (the
+Personal tier is enough), and the server forwards it to AeroAPI as `x-apikey`
+on every call. The MCP endpoint is Streamable HTTP (stateless, JSON
+responses), reachable as either:
+
+- `https://your-host/mcp/<aeroapi key>`: for claude.ai custom connectors,
+  which only take a URL. Add it under Settings > Connectors > Add custom
+  connector.
+- `https://your-host/mcp` with `Authorization: Bearer <aeroapi key>`: for
+  clients that can set headers.
+
+Since the key is the only credential, anyone can connect and list the tool,
+but a lookup only works with a key AeroAPI accepts; with a bad key the tool
+returns AeroAPI's 401 as an error. The key is never logged. Keep the URL
+private all the same: it's your AeroAPI key, and lookups are billed to it.
+
+`/healthz` answers `ok`. Every other path is a 404.
 
 | Variable | |
 | --- | --- |
-| `AEROAPI_MCP_TOKEN` | Shared secret, at least 32 characters. |
-| `AEROAPI_KEY` | Your AeroAPI key (the Personal tier is enough). |
 | `AEROAPI_BASE_URL` | Optional, defaults to `https://aeroapi.flightaware.com/aeroapi`. |
-
-The MCP endpoint is Streamable HTTP (stateless, JSON responses), reachable as
-either:
-
-- `https://your-host/mcp/<token>`: for claude.ai custom connectors, which only
-  take a URL. Add it under Settings > Connectors > Add custom connector.
-- `https://your-host/mcp` with `Authorization: Bearer <token>`: for clients
-  that can set headers.
-
-`/healthz` answers `ok`. Every other path is a 404.
 
 Images for `linux/amd64` and `linux/arm64` are built and pushed to
 `ghcr.io/1lann/aeroapi-mcp` on every push to `main`; the run summary has the
